@@ -17,12 +17,14 @@
     .lock.on { background: #f97316; color: #000; }
     .sub { background: #2d3139; color: #fff; }
     .add { background: #2563eb; color: #fff; }
+    .restore { background: #7c3aed; color: #fff; }
     .play { background: #22c55e; color: #000; }
     .pause { background: #eab308; color: #000; }
     .fi { background: #14b8a6; color: #000; }
     .fo { background: #f59e0b; color: #000; }
     .stop { background: #ef4444; color: #fff; }
-    .status { font-size: 12px; color: #9ca3af; padding: 8px 12px 0; }
+    .top-bar { padding: 8px 12px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .status { font-size: 12px; color: #9ca3af; flex: 1; min-width: 180px; }
     main { padding: 10px 12px 84px; display: grid; gap: 12px; }
     .card { background: #1c1d21; border: 1px solid #333; border-radius: 12px; padding: 12px; display: grid; gap: 10px; }
     .card.playing { border-color: #22c55e; }
@@ -43,12 +45,18 @@
   <header>
     <h1>舞台音響</h1>
     <button id="lockBtn" class="lock">編集可</button>
-    <label id="loadLabel" class="btn sub">設定読込<input id="jsonInput" type="file" hidden /></label>
+    <button id="loadBtn" class="sub">設定読込</button>
     <button id="saveBtn" class="sub">設定保存</button>
-    <label id="addLabel" class="btn add">＋音源追加<input id="audioInput" type="file" multiple hidden /></label>
+    <button id="addBtn" class="add">＋音源追加</button>
+    <input id="jsonInput" type="file" hidden />
+    <input id="audioInput" type="file" multiple hidden />
   </header>
 
-  <div class="status" id="status">「＋音源追加」または「設定読込」で開始してください。</div>
+  <div class="top-bar">
+    <div class="status" id="status">「＋音源追加」または「設定読込」で開始してください。</div>
+    <button id="restoreBtn" class="restore" style="display:none;">前回の続きを復元</button>
+  </div>
+
   <main id="list"></main>
 
   <footer>
@@ -61,6 +69,11 @@
     let ctx = null;
     let isLocked = false;
     let tracks = [];
+    let backupCache = null;
+
+    const DB_NAME = "butai_music_db";
+    const STORE_NAME = "state";
+    const BACKUP_KEY = "latest";
 
     const setStatus = (msg) => { document.getElementById("status").textContent = msg; };
     const gainCurve = (v) => Math.max(0.0001, v * v);
@@ -69,6 +82,83 @@
       return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
     };
 
+    /* --- IndexedDB 自動バックアップ --- */
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains(STORE_NAME)) {
+            req.result.createObjectStore(STORE_NAME);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function saveBackup() {
+      try {
+        const db = await openDB();
+        const payload = tracks.map(t => ({
+          title: t.title,
+          mimeType: t.mimeType,
+          blob: t.blob,
+          volume: t.volume,
+          startTime: t.startTime,
+          fadeIn: t.fadeIn,
+          fadeOut: t.fadeOut,
+          loop: t.loop
+        }));
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, "readwrite");
+          tx.objectStore(STORE_NAME).put(payload, BACKUP_KEY);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        backupCache = payload;
+        updateRestoreBtn();
+      } catch (e) {
+        console.warn("Backup skipped:", e);
+      }
+    }
+
+    async function checkBackup() {
+      try {
+        const db = await openDB();
+        const data = await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, "readonly");
+          const req = tx.objectStore(STORE_NAME).get(BACKUP_KEY);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+        });
+        if (Array.isArray(data) && data.length > 0) {
+          backupCache = data;
+          updateRestoreBtn();
+        }
+      } catch (e) {
+        console.warn("Backup check failed:", e);
+      }
+    }
+
+    function updateRestoreBtn() {
+      const btn = document.getElementById("restoreBtn");
+      if (tracks.length === 0 && backupCache && backupCache.length > 0 && !isLocked) {
+        btn.style.display = "inline-block";
+        btn.textContent = `前回の続きを復元（${backupCache.length}曲）`;
+      } else {
+        btn.style.display = "none";
+      }
+    }
+
+    function restoreFromBackup() {
+      if (!backupCache || !backupCache.length) return;
+      clearTracks(false);
+      tracks = backupCache.map(item => createTrackObj(item));
+      render();
+      setStatus(`前回の続きを復元しました（${tracks.length} 曲）`);
+    }
+
+    /* --- 音声再生まわり --- */
     function ensureAudioCtx() {
       if (!ctx) ctx = new AudioCtx();
       if (ctx.state === "suspended") ctx.resume();
@@ -89,21 +179,25 @@
       }
     }
 
-    function createTrackObj({ title, mimeType, dataUrl, volume = 0.8, startTime = 0, fadeIn = 2, fadeOut = 2, loop = false }) {
-      const audio = new Audio(dataUrl);
+    function createTrackObj({ title, mimeType = "audio/mpeg", blob, volume = 0.8, startTime = 0, fadeIn = 2, fadeOut = 2, loop = false }) {
+      const objectUrl = URL.createObjectURL(blob);
+      const audio = new Audio(objectUrl);
       audio.preload = "metadata";
       audio.loop = loop;
       audio.playsInline = true;
 
       const t = {
         id: Math.random().toString(36).slice(2),
-        title, mimeType, dataUrl, audio,
+        title, mimeType, blob, objectUrl, audio,
         volume, startTime, fadeIn, fadeOut, loop,
         gainNode: null, fadeTimer: null, seeking: false
       };
 
       audio.addEventListener("loadedmetadata", () => updateTrackUI(t));
       audio.addEventListener("timeupdate", () => updateTrackUI(t));
+      audio.addEventListener("error", () => {
+        setStatus(`「${t.title}」はブラウザ非対応の形式のため再生できません`);
+      });
       audio.addEventListener("ended", () => {
         if (!t.loop) {
           audio.currentTime = t.startTime || 0;
@@ -113,31 +207,33 @@
       return t;
     }
 
-    function fileToDataUrl(file) {
-      return new Promise((resolve, reject) => {
-        const r = new FileReader();
-        r.onload = () => resolve(r.result);
-        r.onerror = () => reject(r.error);
-        r.readAsDataURL(file);
-      });
+    function clearTracks(alsoSave = true) {
+      for (const t of tracks) {
+        hardStop(t);
+        if (t.objectUrl) URL.revokeObjectURL(t.objectUrl);
+      }
+      tracks = [];
+      if (alsoSave) saveBackup();
     }
 
     async function addFiles(files) {
-      setStatus("音源を読み込み中...");
+      setStatus("音源を追加中...");
+      let added = 0;
       for (const file of files) {
         try {
-          const dataUrl = await fileToDataUrl(file);
           tracks.push(createTrackObj({
             title: file.name.replace(/\.[^.]+$/, ""),
             mimeType: file.type || "audio/mpeg",
-            dataUrl
+            blob: file
           }));
+          added++;
         } catch (e) {
           console.error(e);
         }
       }
       render();
-      setStatus(`登録済み：${tracks.length} 曲`);
+      await saveBackup();
+      setStatus(`登録済み：${tracks.length} 曲（今回 +${added} 曲／自動バックアップ済）`);
     }
 
     function stopTrack(t, fade) {
@@ -158,7 +254,7 @@
     function hardStop(t) {
       clearTimeout(t.fadeTimer);
       t.audio.pause();
-      t.audio.currentTime = t.startTime || 0;
+      try { t.audio.currentTime = t.startTime || 0; } catch (_) {}
       if (t.gainNode && ctx) {
         t.gainNode.gain.cancelScheduledValues(ctx.currentTime);
         t.gainNode.gain.setValueAtTime(gainCurve(t.volume), ctx.currentTime);
@@ -170,7 +266,7 @@
       clearTimeout(t.fadeTimer);
       connectGain(t);
       if (fromStart) {
-        t.audio.currentTime = t.startTime || 0;
+        try { t.audio.currentTime = t.startTime || 0; } catch (_) {}
       }
       if (t.gainNode && ctx) {
         const now = ctx.currentTime;
@@ -197,48 +293,80 @@
       }
     }
 
-    function saveJSON() {
+    /* --- JSON 保存・読込 --- */
+    function blobToDataUrl(blob) {
+      return new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+        r.readAsDataURL(blob);
+      });
+    }
+
+    function dataUrlToBlob(dataUrl, fallbackMime = "audio/mpeg") {
+      const parts = dataUrl.split(",");
+      const mime = (parts[0].match(/:(.*?);/) || [])[1] || fallbackMime;
+      const bin = atob(parts[1] || "");
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      return new Blob([arr], { type: mime });
+    }
+
+    async function saveJSON() {
       if (!tracks.length) return setStatus("保存する音源がありません。");
-      const data = {
-        version: 3,
-        tracks: tracks.map(t => ({
-          title: t.title, mimeType: t.mimeType, dataUrl: t.dataUrl,
-          volume: t.volume, startTime: t.startTime, fadeIn: t.fadeIn, fadeOut: t.fadeOut, loop: t.loop
-        }))
-      };
-      const blob = new Blob([JSON.stringify(data)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "butai-cue.json";
-      a.click();
-      URL.revokeObjectURL(url);
-      setStatus(`設定を保存しました（${tracks.length} 曲）`);
+      setStatus("設定ファイルを作成中...");
+      try {
+        const outTracks = [];
+        for (const t of tracks) {
+          const dataUrl = await blobToDataUrl(t.blob);
+          outTracks.push({
+            title: t.title, mimeType: t.mimeType, dataUrl,
+            volume: t.volume, startTime: t.startTime, fadeIn: t.fadeIn, fadeOut: t.fadeOut, loop: t.loop
+          });
+        }
+        const blob = new Blob([JSON.stringify({ version: 3, tracks: outTracks })], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "butai-cue.json";
+        a.click();
+        URL.revokeObjectURL(url);
+        setStatus(`設定を保存しました（${tracks.length} 曲）`);
+      } catch (e) {
+        setStatus(`保存エラー: ${e.message}`);
+      }
     }
 
     async function loadJSON(file) {
-      tracks.forEach(hardStop);
+      setStatus("設定ファイルを読み込み中...");
       try {
         const data = JSON.parse(await file.text());
         const list = Array.isArray(data) ? data : data.tracks;
         if (!Array.isArray(list)) throw new Error("JSON形式が不正です");
-        tracks = list.map(item => createTrackObj({
-          title: item.title || "無題",
-          mimeType: item.mimeType || "audio/mpeg",
-          dataUrl: item.dataUrl || `data:${item.mimeType || "audio/mpeg"};base64,${item.audioBase64 || ""}`,
-          volume: Number(item.volume ?? 0.8),
-          startTime: Number(item.startTime ?? 0),
-          fadeIn: Number(item.fadeIn ?? 2),
-          fadeOut: Number(item.fadeOut ?? 2),
-          loop: Boolean(item.loop)
-        }));
+        clearTracks(false);
+        tracks = list.map(item => {
+          const dUrl = item.dataUrl || `data:${item.mimeType || "audio/mpeg"};base64,${item.audioBase64 || ""}`;
+          const blob = dataUrlToBlob(dUrl, item.mimeType || "audio/mpeg");
+          return createTrackObj({
+            title: item.title || "無題",
+            mimeType: item.mimeType || "audio/mpeg",
+            blob,
+            volume: Number(item.volume ?? 0.8),
+            startTime: Number(item.startTime ?? 0),
+            fadeIn: Number(item.fadeIn ?? 2),
+            fadeOut: Number(item.fadeOut ?? 2),
+            loop: Boolean(item.loop)
+          });
+        });
         render();
-        setStatus(`復元しました（${tracks.length} 曲）`);
+        await saveBackup();
+        setStatus(`復元しました（${tracks.length} 曲／自動バックアップ済）`);
       } catch (e) {
         setStatus(`読込エラー: ${e.message}`);
       }
     }
 
+    /* --- UI 更新 --- */
     function updateTrackUI(t) {
       const card = document.querySelector(`[data-id="${t.id}"]`);
       if (!card) return;
@@ -267,10 +395,9 @@
       const btn = document.getElementById("lockBtn");
       btn.textContent = isLocked ? "ロック中" : "編集可";
       btn.classList.toggle("on", isLocked);
-      document.getElementById("addLabel").classList.toggle("disabled", isLocked);
-      document.getElementById("loadLabel").classList.toggle("disabled", isLocked);
-      document.getElementById("audioInput").disabled = isLocked;
-      document.getElementById("jsonInput").disabled = isLocked;
+      document.getElementById("addBtn").disabled = isLocked;
+      document.getElementById("loadBtn").disabled = isLocked;
+      updateRestoreBtn();
     }
 
     function render() {
@@ -325,15 +452,19 @@
         card.querySelector('[data-act="up"]').onclick = () => {
           [tracks[idx - 1], tracks[idx]] = [tracks[idx], tracks[idx - 1]];
           render();
+          saveBackup();
         };
         card.querySelector('[data-act="down"]').onclick = () => {
           [tracks[idx + 1], tracks[idx]] = [tracks[idx], tracks[idx + 1]];
           render();
+          saveBackup();
         };
         card.querySelector('[data-act="del"]').onclick = () => {
           hardStop(t);
+          if (t.objectUrl) URL.revokeObjectURL(t.objectUrl);
           tracks.splice(idx, 1);
           render();
+          saveBackup();
         };
 
         const seek = card.querySelector('[data-role="seek"]');
@@ -347,11 +478,15 @@
           }
           updateTrackUI(t);
         };
-        seek.onchange = () => { t.seeking = false; };
+        seek.onchange = () => {
+          t.seeking = false;
+          if (t.audio.paused) saveBackup();
+        };
 
         card.querySelector('[data-act="loop"]').onchange = (e) => {
           t.loop = e.target.checked;
           t.audio.loop = t.loop;
+          saveBackup();
         };
         card.querySelector('[data-act="vol"]').oninput = (e) => {
           t.volume = parseFloat(e.target.value);
@@ -360,18 +495,22 @@
             t.gainNode.gain.setTargetAtTime(gainCurve(t.volume), ctx.currentTime, 0.03);
           }
         };
+        card.querySelector('[data-act="vol"]').onchange = () => saveBackup();
         card.querySelector('[data-act="start"]').onchange = (e) => {
           t.startTime = Math.max(0, parseFloat(e.target.value) || 0);
           if (t.audio.paused) t.audio.currentTime = t.startTime;
           updateTrackUI(t);
+          saveBackup();
         };
         card.querySelector('[data-act="fiSec"]').onchange = (e) => {
           t.fadeIn = Math.max(0, parseFloat(e.target.value) || 0);
           card.querySelector('[data-act="fi"]').textContent = `FI (${t.fadeIn}s)`;
+          saveBackup();
         };
         card.querySelector('[data-act="foSec"]').onchange = (e) => {
           t.fadeOut = Math.max(0, parseFloat(e.target.value) || 0);
           card.querySelector('[data-act="fo"]').textContent = `FO (${t.fadeOut}s)`;
+          saveBackup();
         };
 
         list.appendChild(card);
@@ -379,6 +518,9 @@
       });
     }
 
+    document.getElementById("addBtn").onclick = () => document.getElementById("audioInput").click();
+    document.getElementById("loadBtn").onclick = () => document.getElementById("jsonInput").click();
+    document.getElementById("restoreBtn").onclick = restoreFromBackup;
     document.getElementById("audioInput").onchange = async (e) => {
       const files = Array.from(e.target.files || []);
       e.target.value = "";
@@ -395,6 +537,7 @@
     document.getElementById("allStopBtn").onclick = () => tracks.forEach(hardStop);
 
     render();
+    checkBackup();
   </script>
 </body>
 </html>
