@@ -210,4 +210,191 @@
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "but
+      a.download = "butai-cue.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      setStatus(`設定を保存しました（${tracks.length} 曲）`);
+    }
+
+    async function loadJSON(file) {
+      tracks.forEach(hardStop);
+      try {
+        const data = JSON.parse(await file.text());
+        const list = Array.isArray(data) ? data : data.tracks;
+        if (!Array.isArray(list)) throw new Error("JSON形式が不正です");
+        tracks = list.map(item => createTrackObj({
+          title: item.title || "無題",
+          mimeType: item.mimeType || "audio/mpeg",
+          dataUrl: item.dataUrl || `data:${item.mimeType || "audio/mpeg"};base64,${item.audioBase64 || ""}`,
+          volume: Number(item.volume ?? 0.8),
+          startTime: Number(item.startTime ?? 0),
+          fadeIn: Number(item.fadeIn ?? 2),
+          fadeOut: Number(item.fadeOut ?? 2),
+          loop: Boolean(item.loop)
+        }));
+        render();
+        setStatus(`復元しました（${tracks.length} 曲）`);
+      } catch (e) {
+        setStatus(`読込エラー: ${e.message}`);
+      }
+    }
+
+    function updateTrackUI(t) {
+      const card = document.querySelector(`[data-id="${t.id}"]`);
+      if (!card) return;
+      const dur = isFinite(t.audio.duration) ? t.audio.duration : 0;
+      const cur = t.audio.currentTime || 0;
+      const isPlaying = !t.audio.paused;
+      const isPausedMid = t.audio.paused && cur > (t.startTime || 0) + 0.05;
+
+      card.classList.toggle("playing", isPlaying);
+      card.classList.toggle("paused", isPausedMid);
+
+      const pauseBtn = card.querySelector('[data-act="pause"]');
+      pauseBtn.textContent = isPausedMid ? "再開" : "一時停止";
+      pauseBtn.disabled = !isPlaying && !isPausedMid;
+
+      const seek = card.querySelector('[data-role="seek"]');
+      if (!t.seeking) {
+        seek.max = dur > 0 ? dur : 1;
+        seek.value = cur;
+      }
+      card.querySelector('[data-role="cur"]').textContent = `${fmt(cur)} / ${fmt(dur)}`;
+      card.querySelector('[data-role="rem"]').textContent = dur > 0 ? `-${fmt(dur - cur)}` : "";
+    }
+
+    function syncLock() {
+      const btn = document.getElementById("lockBtn");
+      btn.textContent = isLocked ? "ロック中" : "編集可";
+      btn.classList.toggle("on", isLocked);
+      document.getElementById("addLabel").classList.toggle("disabled", isLocked);
+      document.getElementById("loadLabel").classList.toggle("disabled", isLocked);
+      document.getElementById("audioInput").disabled = isLocked;
+      document.getElementById("jsonInput").disabled = isLocked;
+    }
+
+    function render() {
+      syncLock();
+      const list = document.getElementById("list");
+      list.innerHTML = "";
+
+      tracks.forEach((t, idx) => {
+        const card = document.createElement("div");
+        card.className = "card";
+        card.dataset.id = t.id;
+        card.innerHTML = `
+          <div class="row">
+            <div class="title">${idx + 1}. ${t.title}</div>
+            <label style="font-size:12px;"><input type="checkbox" ${t.loop ? "checked" : ""} ${isLocked ? "disabled" : ""} data-act="loop"> ループ</label>
+            <button class="sub" ${isLocked || idx === 0 ? "disabled" : ""} data-act="up">↑</button>
+            <button class="sub" ${isLocked || idx === tracks.length - 1 ? "disabled" : ""} data-act="down">↓</button>
+            <button class="sub" ${isLocked ? "disabled" : ""} data-act="del">削除</button>
+          </div>
+          <div class="seek-row">
+            <input type="range" min="0" max="1" step="0.1" value="0" data-role="seek" />
+            <div class="time-row">
+              <span data-role="cur">0:00 / 0:00</span>
+              <span data-role="rem"></span>
+            </div>
+          </div>
+          <div class="controls">
+            <button class="play" data-act="play">再生</button>
+            <button class="pause" data-act="pause" disabled>一時停止</button>
+            <button class="fi" data-act="fi">FI (${t.fadeIn}s)</button>
+            <button class="fo" data-act="fo">FO (${t.fadeOut}s)</button>
+            <button class="stop" data-act="stop">停止</button>
+          </div>
+          <div class="row">
+            <span style="font-size:12px;width:62px;" data-role="volTxt">音量 ${Math.round(t.volume * 100)}%</span>
+            <input class="vol-range" type="range" min="0" max="1" step="0.01" value="${t.volume}" ${isLocked ? "disabled" : ""} data-act="vol" />
+            <span style="font-size:12px;">開始</span>
+            <input type="number" min="0" step="0.5" value="${t.startTime}" ${isLocked ? "disabled" : ""} data-act="start" />
+            <span style="font-size:12px;">FI</span>
+            <input type="number" min="0" max="30" step="0.5" value="${t.fadeIn}" ${isLocked ? "disabled" : ""} data-act="fiSec" />
+            <span style="font-size:12px;">FO</span>
+            <input type="number" min="0" max="30" step="0.5" value="${t.fadeOut}" ${isLocked ? "disabled" : ""} data-act="foSec" />
+          </div>
+        `;
+
+        card.querySelector('[data-act="play"]').onclick = () => playTrack(t, false, true);
+        card.querySelector('[data-act="pause"]').onclick = () => togglePause(t);
+        card.querySelector('[data-act="fi"]').onclick = () => playTrack(t, true, true);
+        card.querySelector('[data-act="fo"]').onclick = () => stopTrack(t, true);
+        card.querySelector('[data-act="stop"]').onclick = () => stopTrack(t, false);
+
+        card.querySelector('[data-act="up"]').onclick = () => {
+          [tracks[idx - 1], tracks[idx]] = [tracks[idx], tracks[idx - 1]];
+          render();
+        };
+        card.querySelector('[data-act="down"]').onclick = () => {
+          [tracks[idx + 1], tracks[idx]] = [tracks[idx], tracks[idx + 1]];
+          render();
+        };
+        card.querySelector('[data-act="del"]').onclick = () => {
+          hardStop(t);
+          tracks.splice(idx, 1);
+          render();
+        };
+
+        const seek = card.querySelector('[data-role="seek"]');
+        seek.oninput = (e) => {
+          t.seeking = true;
+          const val = Number(e.target.value);
+          t.audio.currentTime = val;
+          if (t.audio.paused) {
+            t.startTime = Math.round(val * 10) / 10;
+            card.querySelector('[data-act="start"]').value = t.startTime;
+          }
+          updateTrackUI(t);
+        };
+        seek.onchange = () => { t.seeking = false; };
+
+        card.querySelector('[data-act="loop"]').onchange = (e) => {
+          t.loop = e.target.checked;
+          t.audio.loop = t.loop;
+        };
+        card.querySelector('[data-act="vol"]').oninput = (e) => {
+          t.volume = parseFloat(e.target.value);
+          card.querySelector('[data-role="volTxt"]').textContent = `音量 ${Math.round(t.volume * 100)}%`;
+          if (t.gainNode && ctx) {
+            t.gainNode.gain.setTargetAtTime(gainCurve(t.volume), ctx.currentTime, 0.03);
+          }
+        };
+        card.querySelector('[data-act="start"]').onchange = (e) => {
+          t.startTime = Math.max(0, parseFloat(e.target.value) || 0);
+          if (t.audio.paused) t.audio.currentTime = t.startTime;
+          updateTrackUI(t);
+        };
+        card.querySelector('[data-act="fiSec"]').onchange = (e) => {
+          t.fadeIn = Math.max(0, parseFloat(e.target.value) || 0);
+          card.querySelector('[data-act="fi"]').textContent = `FI (${t.fadeIn}s)`;
+        };
+        card.querySelector('[data-act="foSec"]').onchange = (e) => {
+          t.fadeOut = Math.max(0, parseFloat(e.target.value) || 0);
+          card.querySelector('[data-act="fo"]').textContent = `FO (${t.fadeOut}s)`;
+        };
+
+        list.appendChild(card);
+        updateTrackUI(t);
+      });
+    }
+
+    document.getElementById("audioInput").onchange = async (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = "";
+      if (files.length) await addFiles(files);
+    };
+    document.getElementById("jsonInput").onchange = async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (file) await loadJSON(file);
+    };
+    document.getElementById("saveBtn").onclick = saveJSON;
+    document.getElementById("lockBtn").onclick = () => { isLocked = !isLocked; render(); };
+    document.getElementById("allFoBtn").onclick = () => tracks.forEach(t => stopTrack(t, true));
+    document.getElementById("allStopBtn").onclick = () => tracks.forEach(hardStop);
+
+    render();
+  </script>
+</body>
+</html>
