@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>舞台音響 プレイヤー</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #111; color: #f3f4f6; }
+    header, footer { position: sticky; background: #1c1d21; padding: 10px 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; z-index: 10; }
+    header { top: 0; border-bottom: 1px solid #333; }
+    footer { bottom: 0; border-top: 1px solid #333; }
+    h1 { font-size: 15px; margin: 0 auto 0 0; }
+    button, .btn { border: 0; border-radius: 8px; padding: 9px 12px; font-weight: 700; font-size: 13px; cursor: pointer; display: inline-block; text-align: center; }
+    button:disabled, .btn.disabled { opacity: 0.35; pointer-events: none; }
+    .lock { background: #374151; color: #fff; }
+    .lock.on { background: #f97316; color: #000; }
+    .sub { background: #2d3139; color: #fff; }
+    .add { background: #2563eb; color: #fff; }
+    .play { background: #22c55e; color: #000; }
+    .pause { background: #eab308; color: #000; }
+    .fi { background: #14b8a6; color: #000; }
+    .fo { background: #f59e0b; color: #000; }
+    .stop { background: #ef4444; color: #fff; }
+    .status { font-size: 12px; color: #9ca3af; padding: 8px 12px 0; }
+    main { padding: 10px 12px 84px; display: grid; gap: 12px; }
+    .card { background: #1c1d21; border: 1px solid #333; border-radius: 12px; padding: 12px; display: grid; gap: 10px; }
+    .card.playing { border-color: #22c55e; }
+    .card.paused { border-color: #eab308; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .title { font-weight: 700; flex: 1; min-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .controls { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+    .seek-row { display: grid; gap: 4px; }
+    .time-row { display: flex; justify-content: space-between; font-size: 11px; color: #9ca3af; font-variant-numeric: tabular-nums; }
+    input[type="range"] { width: 100%; margin: 0; }
+    .vol-range { flex: 1; min-width: 100px; }
+    input[type="number"] { width: 62px; background: #111; color: #fff; border: 1px solid #444; border-radius: 6px; padding: 4px 6px; }
+    footer button { flex: 1; }
+    @media (max-width: 520px) { .controls { grid-template-columns: repeat(3, 1fr); } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>舞台音響</h1>
+    <button id="lockBtn" class="lock">編集可</button>
+    <label id="loadLabel" class="btn sub">設定読込<input id="jsonInput" type="file" hidden /></label>
+    <button id="saveBtn" class="sub">設定保存</button>
+    <label id="addLabel" class="btn add">＋音源追加<input id="audioInput" type="file" multiple hidden /></label>
+  </header>
+
+  <div class="status" id="status">「＋音源追加」または「設定読込」で開始してください。</div>
+  <main id="list"></main>
+
+  <footer>
+    <button id="allFoBtn" class="fo">ALL FADE OUT</button>
+    <button id="allStopBtn" class="stop">ALL STOP</button>
+  </footer>
+
+  <script>
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    let ctx = null;
+    let isLocked = false;
+    let tracks = [];
+
+    const setStatus = (msg) => { document.getElementById("status").textContent = msg; };
+    const gainCurve = (v) => Math.max(0.0001, v * v);
+    const fmt = (sec) => {
+      const s = Math.max(0, Math.floor(sec || 0));
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    };
+
+    function ensureAudioCtx() {
+      if (!ctx) ctx = new AudioCtx();
+      if (ctx.state === "suspended") ctx.resume();
+    }
+
+    function connectGain(t) {
+      ensureAudioCtx();
+      if (t.gainNode) return;
+      try {
+        const src = ctx.createMediaElementSource(t.audio);
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(gainCurve(t.volume), ctx.currentTime);
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        t.gainNode = gain;
+      } catch (e) {
+        console.warn("GainNode fallback:", e);
+      }
+    }
+
+    function createTrackObj({ title, mimeType, dataUrl, volume = 0.8, startTime = 0, fadeIn = 2, fadeOut = 2, loop = false }) {
+      const audio = new Audio(dataUrl);
+      audio.preload = "metadata";
+      audio.loop = loop;
+      audio.playsInline = true;
+
+      const t = {
+        id: Math.random().toString(36).slice(2),
+        title, mimeType, dataUrl, audio,
+        volume, startTime, fadeIn, fadeOut, loop,
+        gainNode: null, fadeTimer: null, seeking: false
+      };
+
+      audio.addEventListener("loadedmetadata", () => updateTrackUI(t));
+      audio.addEventListener("timeupdate", () => updateTrackUI(t));
+      audio.addEventListener("ended", () => {
+        if (!t.loop) {
+          audio.currentTime = t.startTime || 0;
+          updateTrackUI(t);
+        }
+      });
+      return t;
+    }
+
+    function fileToDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+        r.readAsDataURL(file);
+      });
+    }
+
+    async function addFiles(files) {
+      setStatus("音源を読み込み中...");
+      for (const file of files) {
+        try {
+          const dataUrl = await fileToDataUrl(file);
+          tracks.push(createTrackObj({
+            title: file.name.replace(/\.[^.]+$/, ""),
+            mimeType: file.type || "audio/mpeg",
+            dataUrl
+          }));
+        } catch (e) {
+          console.error(e);
+        }
+      }
+      render();
+      setStatus(`登録済み：${tracks.length} 曲`);
+    }
+
+    function stopTrack(t, fade) {
+      clearTimeout(t.fadeTimer);
+      if (t.audio.paused && t.audio.currentTime === (t.startTime || 0)) return;
+
+      if (fade && t.fadeOut > 0 && !t.audio.paused && t.gainNode && ctx) {
+        const now = ctx.currentTime;
+        t.gainNode.gain.cancelScheduledValues(now);
+        t.gainNode.gain.setValueAtTime(Math.max(0.0001, t.gainNode.gain.value), now);
+        t.gainNode.gain.linearRampToValueAtTime(0.0001, now + t.fadeOut);
+        t.fadeTimer = setTimeout(() => hardStop(t), t.fadeOut * 1000);
+      } else {
+        hardStop(t);
+      }
+    }
+
+    function hardStop(t) {
+      clearTimeout(t.fadeTimer);
+      t.audio.pause();
+      t.audio.currentTime = t.startTime || 0;
+      if (t.gainNode && ctx) {
+        t.gainNode.gain.cancelScheduledValues(ctx.currentTime);
+        t.gainNode.gain.setValueAtTime(gainCurve(t.volume), ctx.currentTime);
+      }
+      updateTrackUI(t);
+    }
+
+    function playTrack(t, fade, fromStart = true) {
+      clearTimeout(t.fadeTimer);
+      connectGain(t);
+      if (fromStart) {
+        t.audio.currentTime = t.startTime || 0;
+      }
+      if (t.gainNode && ctx) {
+        const now = ctx.currentTime;
+        const target = gainCurve(t.volume);
+        t.gainNode.gain.cancelScheduledValues(now);
+        if (fade && t.fadeIn > 0) {
+          t.gainNode.gain.setValueAtTime(0.0001, now);
+          t.gainNode.gain.linearRampToValueAtTime(target, now + t.fadeIn);
+        } else {
+          t.gainNode.gain.setValueAtTime(target, now);
+        }
+      }
+      t.audio.play().catch(err => setStatus(`再生エラー: ${err.message}`));
+      updateTrackUI(t);
+    }
+
+    function togglePause(t) {
+      clearTimeout(t.fadeTimer);
+      if (!t.audio.paused) {
+        t.audio.pause();
+        updateTrackUI(t);
+      } else {
+        playTrack(t, false, false);
+      }
+    }
+
+    function saveJSON() {
+      if (!tracks.length) return setStatus("保存する音源がありません。");
+      const data = {
+        version: 3,
+        tracks: tracks.map(t => ({
+          title: t.title, mimeType: t.mimeType, dataUrl: t.dataUrl,
+          volume: t.volume, startTime: t.startTime, fadeIn: t.fadeIn, fadeOut: t.fadeOut, loop: t.loop
+        }))
+      };
+      const blob = new Blob([JSON.stringify(data)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "but
