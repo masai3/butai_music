@@ -518,8 +518,12 @@
           <div class="row">
             <span style="font-size:12px;width:62px;" data-role="volTxt">音量 ${Math.round(t.volume * 100)}%</span>
             <input class="vol-range" type="range" min="0" max="1" step="0.01" value="${t.volume}" ${isLocked ? "disabled" : ""} data-act="vol" />
+          </div>
+          <div class="row">
             <span style="font-size:12px;">FI(s)</span>
             <input type="number" min="0" max="30" step="0.5" value="${t.fadeIn}" ${isLocked ? "disabled" : ""} data-act="fiSec" />
+          </div>
+          <div class="row">
             <span style="font-size:12px;">FO(s)</span>
             <input type="number" min="0" max="30" step="0.5" value="${t.fadeOut}" ${isLocked ? "disabled" : ""} data-act="foSec" />
           </div>
