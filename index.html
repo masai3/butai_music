@@ -108,6 +108,7 @@
           blob: t.blob,
           volume: t.volume,
           startTime: t.startTime,
+          endTime: t.endTime,
           fadeIn: t.fadeIn,
           fadeOut: t.fadeOut,
           loop: t.loop,
@@ -163,29 +164,39 @@
       setStatus(`前回の続きを復元しました（${tracks.length} 曲）`);
     }
 
-    /* --- ループ制御 --- */
+    /* --- 再生終了・ループ制御 --- */
     function hasCustomLoop(t) {
-      return t.loop && (t.loopStart > 0 || t.loopEnd > 0);
+      return t.loop && (t.loopStart > 0 || t.loopEnd > 0 || t.endTime > 0);
     }
 
     function syncNativeLoop(t) {
-      // 曲全体ループのときだけネイティブの audio.loop を使う（区間指定時はタイマー制御）
+      // 曲全体ループのときだけネイティブの audio.loop を使う（区間・終了時刻指定時はタイマー制御）
       t.audio.loop = t.loop && !hasCustomLoop(t);
     }
 
-    function checkCustomLoops() {
+    function checkPlaybackBounds() {
       for (const t of tracks) {
-        if (!t.loop || t.audio.paused || t.seeking) continue;
-        if (!hasCustomLoop(t)) continue;
+        if (t.audio.paused || t.seeking) continue;
 
         const dur = isFinite(t.audio.duration) ? t.audio.duration : 0;
-        const lStart = Math.max(0, t.loopStart || 0);
-        const lEnd = (t.loopEnd > 0 && t.loopEnd > lStart)
-          ? (dur > 0 ? Math.min(t.loopEnd, dur) : t.loopEnd)
-          : dur;
+        const cur = t.audio.currentTime || 0;
 
-        if (lEnd > lStart && t.audio.currentTime >= lEnd - 0.04) {
-          t.audio.currentTime = lStart;
+        if (t.loop) {
+          if (!hasCustomLoop(t)) continue;
+          const lStart = Math.max(0, t.loopStart || 0);
+          const rawEnd = t.loopEnd > 0 ? t.loopEnd : (t.endTime > 0 ? t.endTime : dur);
+          const lEnd = (rawEnd > lStart)
+            ? (dur > 0 ? Math.min(rawEnd, dur) : rawEnd)
+            : dur;
+
+          if (lEnd > lStart && cur >= lEnd - 0.04) {
+            t.audio.currentTime = lStart;
+          }
+        } else if (t.endTime > 0) {
+          const limit = dur > 0 ? Math.min(t.endTime, dur) : t.endTime;
+          if (limit > (t.startTime || 0) && cur >= limit - 0.04) {
+            hardStop(t);
+          }
         }
       }
     }
@@ -213,7 +224,7 @@
 
     function createTrackObj({
       title, mimeType = "audio/mpeg", blob,
-      volume = 0.8, startTime = 0, fadeIn = 2, fadeOut = 2,
+      volume = 0.8, startTime = 0, endTime = 0, fadeIn = 2, fadeOut = 2,
       loop = false, loopStart = 0, loopEnd = 0
     }) {
       const objectUrl = URL.createObjectURL(blob);
@@ -224,7 +235,7 @@
       const t = {
         id: Math.random().toString(36).slice(2),
         title, mimeType, blob, objectUrl, audio,
-        volume, startTime, fadeIn, fadeOut,
+        volume, startTime, endTime, fadeIn, fadeOut,
         loop, loopStart, loopEnd,
         gainNode: null, fadeTimer: null, seeking: false
       };
@@ -362,11 +373,12 @@
           const dataUrl = await blobToDataUrl(t.blob);
           outTracks.push({
             title: t.title, mimeType: t.mimeType, dataUrl,
-            volume: t.volume, startTime: t.startTime, fadeIn: t.fadeIn, fadeOut: t.fadeOut,
+            volume: t.volume, startTime: t.startTime, endTime: t.endTime,
+            fadeIn: t.fadeIn, fadeOut: t.fadeOut,
             loop: t.loop, loopStart: t.loopStart, loopEnd: t.loopEnd
           });
         }
-        const blob = new Blob([JSON.stringify({ version: 4, tracks: outTracks })], { type: "application/json" });
+        const blob = new Blob([JSON.stringify({ version: 5, tracks: outTracks })], { type: "application/json" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
@@ -394,7 +406,8 @@
             mimeType: item.mimeType || "audio/mpeg",
             blob,
             volume: Number(item.volume ?? 0.8),
-            startTime: Number(item.startTime ?? 0),
+            startTime: Math.max(0, Number(item.startTime ?? 0)),
+            endTime: Math.max(0, Number(item.endTime ?? 0)),
             fadeIn: Number(item.fadeIn ?? 2),
             fadeOut: Number(item.fadeOut ?? 2),
             loop: Boolean(item.loop),
@@ -480,6 +493,9 @@
             <input class="vol-range" type="range" min="0" max="1" step="0.01" value="${t.volume}" ${isLocked ? "disabled" : ""} data-act="vol" />
             <span style="font-size:12px;">開始</span>
             <input type="number" min="0" step="0.5" value="${t.startTime}" ${isLocked ? "disabled" : ""} data-act="start" />
+            <span style="font-size:12px;">終了</span>
+            <input type="number" min="0" step="0.5" value="${t.endTime}" title="0で曲の最後まで" ${isLocked ? "disabled" : ""} data-act="end" />
+            <button class="mini" ${isLocked ? "disabled" : ""} data-act="setEnd">現在値</button>
             <span style="font-size:12px;">FI</span>
             <input type="number" min="0" max="30" step="0.5" value="${t.fadeIn}" ${isLocked ? "disabled" : ""} data-act="fiSec" />
             <span style="font-size:12px;">FO</span>
@@ -545,6 +561,7 @@
 
         const lStartInput = card.querySelector('[data-act="loopStart"]');
         const lEndInput = card.querySelector('[data-act="loopEnd"]');
+        const endInput = card.querySelector('[data-act="end"]');
 
         lStartInput.onchange = (e) => {
           t.loopStart = Math.max(0, parseFloat(e.target.value) || 0);
@@ -583,6 +600,17 @@
           updateTrackUI(t);
           saveBackup();
         };
+        endInput.onchange = (e) => {
+          t.endTime = Math.max(0, parseFloat(e.target.value) || 0);
+          syncNativeLoop(t);
+          saveBackup();
+        };
+        card.querySelector('[data-act="setEnd"]').onclick = () => {
+          t.endTime = round1(t.audio.currentTime || 0);
+          endInput.value = t.endTime;
+          syncNativeLoop(t);
+          saveBackup();
+        };
         card.querySelector('[data-act="fiSec"]').onchange = (e) => {
           t.fadeIn = Math.max(0, parseFloat(e.target.value) || 0);
           card.querySelector('[data-act="fi"]').textContent = `FI (${t.fadeIn}s)`;
@@ -617,7 +645,7 @@
     document.getElementById("allFoBtn").onclick = () => tracks.forEach(t => stopTrack(t, true));
     document.getElementById("allStopBtn").onclick = () => tracks.forEach(hardStop);
 
-    setInterval(checkCustomLoops, 50);
+    setInterval(checkPlaybackBounds, 50);
     render();
     checkBackup();
   </script>
