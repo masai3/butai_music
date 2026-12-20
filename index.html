@@ -32,6 +32,7 @@
     .card.paused { border-color: #eab308; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .loop-row { background: #141519; border: 1px solid #2d3139; border-radius: 8px; padding: 7px 9px; font-size: 12px; }
+    .opt-label { font-size: 12px; display: inline-flex; align-items: center; gap: 3px; color: #d1d5db; }
     .title { font-weight: 700; flex: 1; min-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .controls { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
     .seek-row { display: grid; gap: 4px; }
@@ -109,6 +110,8 @@
           volume: t.volume,
           startTime: t.startTime,
           endTime: t.endTime,
+          autoFadeIn: t.autoFadeIn,
+          autoFadeOut: t.autoFadeOut,
           fadeIn: t.fadeIn,
           fadeOut: t.fadeOut,
           loop: t.loop,
@@ -164,13 +167,12 @@
       setStatus(`前回の続きを復元しました（${tracks.length} 曲）`);
     }
 
-    /* --- 再生終了・ループ制御 --- */
+    /* --- 再生終了・自動FO・ループ制御 --- */
     function hasCustomLoop(t) {
       return t.loop && (t.loopStart > 0 || t.loopEnd > 0 || t.endTime > 0);
     }
 
     function syncNativeLoop(t) {
-      // 曲全体ループのときだけネイティブの audio.loop を使う（区間・終了時刻指定時はタイマー制御）
       t.audio.loop = t.loop && !hasCustomLoop(t);
     }
 
@@ -192,10 +194,24 @@
           if (lEnd > lStart && cur >= lEnd - 0.04) {
             t.audio.currentTime = lStart;
           }
-        } else if (t.endTime > 0) {
-          const limit = dur > 0 ? Math.min(t.endTime, dur) : t.endTime;
-          if (limit > (t.startTime || 0) && cur >= limit - 0.04) {
-            hardStop(t);
+        } else {
+          const limit = (t.endTime > 0)
+            ? (dur > 0 ? Math.min(t.endTime, dur) : t.endTime)
+            : dur;
+
+          if (limit > (t.startTime || 0)) {
+            if (t.autoFadeOut && t.fadeOut > 0 && !t.autoFoTriggered) {
+              const foStart = Math.max(t.startTime || 0, limit - t.fadeOut);
+              if (cur >= foStart - 0.04) {
+                t.autoFoTriggered = true;
+                const remSec = Math.max(0.05, limit - cur);
+                stopTrack(t, true, remSec);
+                continue;
+              }
+            }
+            if (t.endTime > 0 && cur >= limit - 0.04) {
+              hardStop(t);
+            }
           }
         }
       }
@@ -224,7 +240,9 @@
 
     function createTrackObj({
       title, mimeType = "audio/mpeg", blob,
-      volume = 0.8, startTime = 0, endTime = 0, fadeIn = 2, fadeOut = 2,
+      volume = 0.8, startTime = 0, endTime = 0,
+      autoFadeIn = false, autoFadeOut = false,
+      fadeIn = 2, fadeOut = 2,
       loop = false, loopStart = 0, loopEnd = 0
     }) {
       const objectUrl = URL.createObjectURL(blob);
@@ -235,9 +253,11 @@
       const t = {
         id: Math.random().toString(36).slice(2),
         title, mimeType, blob, objectUrl, audio,
-        volume, startTime, endTime, fadeIn, fadeOut,
+        volume, startTime, endTime,
+        autoFadeIn, autoFadeOut,
+        fadeIn, fadeOut,
         loop, loopStart, loopEnd,
-        gainNode: null, fadeTimer: null, seeking: false
+        gainNode: null, fadeTimer: null, seeking: false, autoFoTriggered: false
       };
       syncNativeLoop(t);
 
@@ -251,8 +271,7 @@
           audio.currentTime = Math.max(0, t.loopStart || 0);
           audio.play().catch(() => {});
         } else {
-          audio.currentTime = t.startTime || 0;
-          updateTrackUI(t);
+          hardStop(t);
         }
       });
       return t;
@@ -287,16 +306,17 @@
       setStatus(`登録済み：${tracks.length} 曲（今回 +${added} 曲／自動バックアップ済）`);
     }
 
-    function stopTrack(t, fade) {
+    function stopTrack(t, fade, customDuration = null) {
       clearTimeout(t.fadeTimer);
       if (t.audio.paused && t.audio.currentTime === (t.startTime || 0)) return;
 
-      if (fade && t.fadeOut > 0 && !t.audio.paused && t.gainNode && ctx) {
+      const foSec = customDuration !== null ? customDuration : t.fadeOut;
+      if (fade && foSec > 0 && !t.audio.paused && t.gainNode && ctx) {
         const now = ctx.currentTime;
         t.gainNode.gain.cancelScheduledValues(now);
         t.gainNode.gain.setValueAtTime(Math.max(0.0001, t.gainNode.gain.value), now);
-        t.gainNode.gain.linearRampToValueAtTime(0.0001, now + t.fadeOut);
-        t.fadeTimer = setTimeout(() => hardStop(t), t.fadeOut * 1000);
+        t.gainNode.gain.linearRampToValueAtTime(0.0001, now + foSec);
+        t.fadeTimer = setTimeout(() => hardStop(t), foSec * 1000);
       } else {
         hardStop(t);
       }
@@ -304,6 +324,7 @@
 
     function hardStop(t) {
       clearTimeout(t.fadeTimer);
+      t.autoFoTriggered = false;
       t.audio.pause();
       try { t.audio.currentTime = t.startTime || 0; } catch (_) {}
       if (t.gainNode && ctx) {
@@ -315,16 +336,18 @@
 
     function playTrack(t, fade, fromStart = true) {
       clearTimeout(t.fadeTimer);
+      t.autoFoTriggered = false;
       connectGain(t);
       syncNativeLoop(t);
       if (fromStart) {
         try { t.audio.currentTime = t.startTime || 0; } catch (_) {}
       }
+      const shouldFadeIn = fade || (fromStart && t.autoFadeIn);
       if (t.gainNode && ctx) {
         const now = ctx.currentTime;
         const target = gainCurve(t.volume);
         t.gainNode.gain.cancelScheduledValues(now);
-        if (fade && t.fadeIn > 0) {
+        if (shouldFadeIn && t.fadeIn > 0) {
           t.gainNode.gain.setValueAtTime(0.0001, now);
           t.gainNode.gain.linearRampToValueAtTime(target, now + t.fadeIn);
         } else {
@@ -337,6 +360,7 @@
 
     function togglePause(t) {
       clearTimeout(t.fadeTimer);
+      t.autoFoTriggered = false;
       if (!t.audio.paused) {
         t.audio.pause();
         updateTrackUI(t);
@@ -374,11 +398,12 @@
           outTracks.push({
             title: t.title, mimeType: t.mimeType, dataUrl,
             volume: t.volume, startTime: t.startTime, endTime: t.endTime,
+            autoFadeIn: t.autoFadeIn, autoFadeOut: t.autoFadeOut,
             fadeIn: t.fadeIn, fadeOut: t.fadeOut,
             loop: t.loop, loopStart: t.loopStart, loopEnd: t.loopEnd
           });
         }
-        const blob = new Blob([JSON.stringify({ version: 5, tracks: outTracks })], { type: "application/json" });
+        const blob = new Blob([JSON.stringify({ version: 6, tracks: outTracks })], { type: "application/json" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
@@ -408,6 +433,8 @@
             volume: Number(item.volume ?? 0.8),
             startTime: Math.max(0, Number(item.startTime ?? 0)),
             endTime: Math.max(0, Number(item.endTime ?? 0)),
+            autoFadeIn: Boolean(item.autoFadeIn),
+            autoFadeOut: Boolean(item.autoFadeOut),
             fadeIn: Number(item.fadeIn ?? 2),
             fadeOut: Number(item.fadeOut ?? 2),
             loop: Boolean(item.loop),
@@ -482,7 +509,7 @@
             </div>
           </div>
           <div class="controls">
-            <button class="play" data-act="play">再生</button>
+            <button class="play" data-act="play">${t.autoFadeIn ? "再生(FI)" : "再生"}</button>
             <button class="pause" data-act="pause" disabled>一時停止</button>
             <button class="fi" data-act="fi">FI (${t.fadeIn}s)</button>
             <button class="fo" data-act="fo">FO (${t.fadeOut}s)</button>
@@ -491,15 +518,19 @@
           <div class="row">
             <span style="font-size:12px;width:62px;" data-role="volTxt">音量 ${Math.round(t.volume * 100)}%</span>
             <input class="vol-range" type="range" min="0" max="1" step="0.01" value="${t.volume}" ${isLocked ? "disabled" : ""} data-act="vol" />
+            <span style="font-size:12px;">FI(s)</span>
+            <input type="number" min="0" max="30" step="0.5" value="${t.fadeIn}" ${isLocked ? "disabled" : ""} data-act="fiSec" />
+            <span style="font-size:12px;">FO(s)</span>
+            <input type="number" min="0" max="30" step="0.5" value="${t.fadeOut}" ${isLocked ? "disabled" : ""} data-act="foSec" />
+          </div>
+          <div class="row">
             <span style="font-size:12px;">開始</span>
             <input type="number" min="0" step="0.5" value="${t.startTime}" ${isLocked ? "disabled" : ""} data-act="start" />
-            <span style="font-size:12px;">終了</span>
+            <label class="opt-label"><input type="checkbox" ${t.autoFadeIn ? "checked" : ""} ${isLocked ? "disabled" : ""} data-act="autoFi"> FI</label>
+            <span style="font-size:12px;margin-left:4px;">終了</span>
             <input type="number" min="0" step="0.5" value="${t.endTime}" title="0で曲の最後まで" ${isLocked ? "disabled" : ""} data-act="end" />
             <button class="mini" ${isLocked ? "disabled" : ""} data-act="setEnd">現在値</button>
-            <span style="font-size:12px;">FI</span>
-            <input type="number" min="0" max="30" step="0.5" value="${t.fadeIn}" ${isLocked ? "disabled" : ""} data-act="fiSec" />
-            <span style="font-size:12px;">FO</span>
-            <input type="number" min="0" max="30" step="0.5" value="${t.fadeOut}" ${isLocked ? "disabled" : ""} data-act="foSec" />
+            <label class="opt-label"><input type="checkbox" ${t.autoFadeOut ? "checked" : ""} ${isLocked ? "disabled" : ""} data-act="autoFo"> FO</label>
           </div>
           <div class="row loop-row" data-role="loopRow" style="display:${t.loop ? "flex" : "none"};">
             <span>L開始(s)</span>
@@ -539,6 +570,7 @@
         const seek = card.querySelector('[data-role="seek"]');
         seek.oninput = (e) => {
           t.seeking = true;
+          t.autoFoTriggered = false;
           const val = Number(e.target.value);
           t.audio.currentTime = val;
           if (t.audio.paused) {
@@ -600,6 +632,11 @@
           updateTrackUI(t);
           saveBackup();
         };
+        card.querySelector('[data-act="autoFi"]').onchange = (e) => {
+          t.autoFadeIn = e.target.checked;
+          card.querySelector('[data-act="play"]').textContent = t.autoFadeIn ? "再生(FI)" : "再生";
+          saveBackup();
+        };
         endInput.onchange = (e) => {
           t.endTime = Math.max(0, parseFloat(e.target.value) || 0);
           syncNativeLoop(t);
@@ -609,6 +646,10 @@
           t.endTime = round1(t.audio.currentTime || 0);
           endInput.value = t.endTime;
           syncNativeLoop(t);
+          saveBackup();
+        };
+        card.querySelector('[data-act="autoFo"]').onchange = (e) => {
+          t.autoFadeOut = e.target.checked;
           saveBackup();
         };
         card.querySelector('[data-act="fiSec"]').onchange = (e) => {
