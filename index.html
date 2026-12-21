@@ -314,9 +314,9 @@
       if (fade && foSec > 0 && !t.audio.paused && t.gainNode && ctx) {
         const now = ctx.currentTime;
         t.gainNode.gain.cancelScheduledValues(now);
-        t.gainNode.gain.setValueAtTime(Math.max(0.0001, t.gainNode.gain.value), now);
-        t.gainNode.gain.linearRampToValueAtTime(0.0001, now + foSec);
-        t.fadeTimer = setTimeout(() => hardStop(t), foSec * 1000);
+        t.gainNode.gain.setValueAtTime(t.gainNode.gain.value, now);
+        t.gainNode.gain.linearRampToValueAtTime(0, now + foSec);
+        t.fadeTimer = setTimeout(() => hardStop(t), foSec * 1000 + 80);
       } else {
         hardStop(t);
       }
@@ -325,12 +325,13 @@
     function hardStop(t) {
       clearTimeout(t.fadeTimer);
       t.autoFoTriggered = false;
+      if (t.gainNode && ctx) {
+        const now = ctx.currentTime;
+        t.gainNode.gain.cancelScheduledValues(now);
+        t.gainNode.gain.setValueAtTime(0, now);
+      }
       t.audio.pause();
       try { t.audio.currentTime = t.startTime || 0; } catch (_) {}
-      if (t.gainNode && ctx) {
-        t.gainNode.gain.cancelScheduledValues(ctx.currentTime);
-        t.gainNode.gain.setValueAtTime(gainCurve(t.volume), ctx.currentTime);
-      }
       updateTrackUI(t);
     }
 
@@ -623,7 +624,7 @@
         card.querySelector('[data-act="vol"]').oninput = (e) => {
           t.volume = parseFloat(e.target.value);
           card.querySelector('[data-role="volTxt"]').textContent = `音量 ${Math.round(t.volume * 100)}%`;
-          if (t.gainNode && ctx) {
+          if (t.gainNode && ctx && !t.audio.paused) {
             t.gainNode.gain.setTargetAtTime(gainCurve(t.volume), ctx.currentTime, 0.03);
           }
         };
@@ -691,6 +692,7 @@
     setInterval(checkPlaybackBounds, 50);
     render();
     checkBackup();
+
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("./sw.js").catch((e) => console.warn("SW:", e));
     }
